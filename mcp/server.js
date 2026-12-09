@@ -8,6 +8,7 @@ import * as cheap from "./lib/cheapinboxes.js";
 import * as cf from "./lib/cloudflare.js";
 import * as hospital from "./lib/hospital.js";
 import * as ice from "./lib/icemail.js";
+import * as isup from "./lib/inboxsupply.js";
 import { registerAgents } from "./agents.js";
 
 const REMOTE_ANNOTATIONS = {
@@ -18,6 +19,15 @@ const REMOTE_ANNOTATIONS = {
   run_campaign_agent: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   namesilo_list_domains: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   porkbun_list_domains: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  inboxsupply_list_domains: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  inboxsupply_get_domain: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  inboxsupply_domain_dns: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  inboxsupply_check_domain: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  inboxsupply_list_mailboxes: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  inboxsupply_mailboxes_by_domain: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  inboxsupply_get_mailbox: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  inboxsupply_account: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  inboxsupply_update_nameservers: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
 };
 
 export function buildServer({ allowedTools = null, remote = false } = {}) {
@@ -1240,6 +1250,136 @@ export function buildServer({ allowedTools = null, remote = false } = {}) {
                      prewarm: ice.listPrewarm, domain_tags: ice.listDomainTags, mailbox_tags: ice.listMailboxTags,
                      ns_records: ice.getDomainNsRecords, webhooks: ice.listWebhooks }[view];
         return ok(await fn({}));
+      } catch (e) { return err(e); }
+    }
+  );
+
+  // ── InboxSupply (read-only, + registrar nameserver update) ─────────────────
+  // Mailbox/domain reseller, same whitelabel platform as Icemail. Spend/mutate
+  // endpoints (order, wallet top-up, prewarm buy, export, DNS writes) are
+  // deliberately not exposed — read surfaces only, plus the nameserver updater
+  // below which writes to the REGISTRAR, not to InboxSupply.
+  server.tool("inboxsupply_list_domains",
+    "List InboxSupply domains (read-only). Pages through everything by default (API returns ≤50/page). Optional `search` filters by name.",
+    { search: z.string().optional(), all: z.boolean().optional().describe("Page through everything (default true)"), max: z.number().optional() },
+    async (a) => { try { return ok(await isup.listDomains(a)); } catch (e) { return err(e); } }
+  );
+
+  server.tool("inboxsupply_get_domain",
+    "Get one InboxSupply domain by id (read-only).",
+    { id: z.string() },
+    async (a) => { try { return ok(await isup.getDomain(a)); } catch (e) { return err(e); } }
+  );
+
+  server.tool("inboxsupply_domain_dns",
+    "Get an InboxSupply domain's DNS records by domain id (read-only).",
+    { id: z.string() },
+    async (a) => { try { return ok(await isup.getDomainDnsRecords(a)); } catch (e) { return err(e); } }
+  );
+
+  server.tool("inboxsupply_check_domain",
+    "Check domain availability at InboxSupply (read-only lookup — a quote, not a purchase). `search` is the domain to check.",
+    { search: z.string().describe("Domain to check, e.g. example.com") },
+    async (a) => { try { return ok(await isup.checkDomainAvailable(a)); } catch (e) { return err(e); } }
+  );
+
+  server.tool("inboxsupply_list_mailboxes",
+    "List InboxSupply mailboxes (read-only). Pages through everything by default. Optional `search` filter.",
+    { search: z.string().optional(), all: z.boolean().optional().describe("Page through everything (default true)"), max: z.number().optional() },
+    async (a) => { try { return ok(await isup.listMailboxes(a)); } catch (e) { return err(e); } }
+  );
+
+  server.tool("inboxsupply_mailboxes_by_domain",
+    "List InboxSupply mailboxes under one domain id (read-only).",
+    { id: z.string() },
+    async (a) => { try { return ok(await isup.getMailboxesByDomain(a)); } catch (e) { return err(e); } }
+  );
+
+  server.tool("inboxsupply_get_mailbox",
+    "Get one InboxSupply mailbox by id (read-only). Set include_credentials to also fetch its auth (2FA/authenticator) + app-password — treat that output as secret.",
+    { id: z.string(), include_credentials: z.boolean().optional().describe("Default false") },
+    async ({ id, include_credentials }) => {
+      try {
+        const mailbox = await isup.getMailbox({ id });
+        if (!include_credentials) return ok(mailbox);
+        const [auth, app_password] = await Promise.all([
+          isup.getMailboxAuth({ id }).catch(e => ({ error: String(e).slice(0, 120) })),
+          isup.getMailboxAppPassword({ id }).catch(e => ({ error: String(e).slice(0, 120) })),
+        ]);
+        return ok({ mailbox, auth, app_password });
+      } catch (e) { return err(e); }
+    }
+  );
+
+  server.tool("inboxsupply_account",
+    "InboxSupply account-level reads: workspaces, wallet balance, prewarm status, or nameserver records. A balance read is not a spend.",
+    { view: z.enum(["workspaces", "wallet", "prewarm", "ns_records"]) },
+    async ({ view }) => {
+      try {
+        const fn = { workspaces: isup.listWorkspaces, wallet: isup.getWallet,
+                     prewarm: isup.listPrewarm, ns_records: isup.getDomainNsRecords }[view];
+        return ok(await fn({}));
+      } catch (e) { return err(e); }
+    }
+  );
+
+  server.tool("inboxsupply_update_nameservers",
+    "Point domains at InboxSupply's nameservers. InboxSupply's API only FETCHES the nameserver set (GET /domain/ns-records — its doc: 'point your domains to these at your registrar'); it has no set-NS endpoint, because nameserver delegation lives at the registrar. So this fetches that account-level ClouDNS set once and writes it at each domain's own registrar (NameSilo → Porkbun → Dynadot). Default targets every InboxSupply domain still PENDING; pass a `domains` list to target specific ones (any status), or dry_run:true to preview. Registrar write only — never buys, renews, or charges InboxSupply. Paused between registrar calls for rate limits.",
+    {
+      domains: z.array(z.string()).optional().describe("Limit to these domains (any status); omit to handle every PENDING one"),
+      dry_run: z.boolean().optional().describe("True = report planned changes, write nothing"),
+    },
+    async ({ domains, dry_run }) => {
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      const REGS = ["namesilo", "porkbun", "dynadot"];
+      try {
+        // 1) InboxSupply's account-level nameservers (same set for every domain)
+        const raw = await isup.getDomainNsRecords();
+        const nameservers = Array.isArray(raw) ? raw : (raw?.nameservers ?? raw?.ns ?? raw?.records ?? []);
+        if (!Array.isArray(nameservers) || nameservers.length < 2) {
+          return err(new Error(`InboxSupply returned no usable nameserver set: ${JSON.stringify(raw).slice(0, 160)}`));
+        }
+        // 2) pick targets: a provided list (any status), else every PENDING domain
+        const all = (await isup.listDomains({ all: true })).domains || [];
+        let targets, requested_not_found = [];
+        if (Array.isArray(domains) && domains.length) {
+          const want = new Set(domains.map(d => d.toLowerCase()));
+          targets = all.filter(d => want.has(String(d.domain).toLowerCase()));
+          const have = new Set(all.map(d => String(d.domain).toLowerCase()));
+          requested_not_found = domains.filter(d => !have.has(d.toLowerCase()));
+        } else {
+          targets = all.filter(d => String(d.status).toUpperCase() === "PENDING");
+        }
+
+        const results = [];
+        for (const d of targets) {
+          const row = { domain: d.domain, registrar: null, nameservers, status: null };
+          // 3) which registrar is it at? probe NameSilo, then Porkbun, then Dynadot
+          for (const r of REGS) {
+            try { await infra.getDomain({ domain: d.domain, registrar: r }); row.registrar = r; break; }
+            catch { /* not at this registrar */ }
+            await sleep(600);
+          }
+          if (!row.registrar) { row.status = "skipped"; row.error = "not found at NameSilo/Porkbun/Dynadot"; results.push(row); continue; }
+          // 4) write the nameservers at the registrar, unless this is a dry run
+          if (dry_run) { row.status = "would_update"; results.push(row); await sleep(400); continue; }
+          try { await infra.updateNameservers({ domain: d.domain, nameservers, registrar: row.registrar }); row.status = "updated"; }
+          catch (e) { row.status = "failed"; row.error = String(e).slice(0, 180); }
+          results.push(row);
+          await sleep(800);   // registrar rate limit between writes
+        }
+
+        return ok({
+          inboxsupply_nameservers: nameservers,
+          processed: targets.length,
+          dry_run: !!dry_run,
+          updated: results.filter(r => r.status === "updated").length,
+          would_update: results.filter(r => r.status === "would_update").length,
+          skipped: results.filter(r => r.status === "skipped").length,
+          failed: results.filter(r => r.status === "failed").length,
+          ...(requested_not_found.length ? { requested_not_found } : {}),
+          results,
+        });
       } catch (e) { return err(e); }
     }
   );
